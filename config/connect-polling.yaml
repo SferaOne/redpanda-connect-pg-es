@@ -1,0 +1,107 @@
+# Альтернатива без logical replication: polling по updated_at
+# Подходит, когда нельзя включить wal_level=logical.
+# При старте и каждые N секунд читает только строки, изменившиеся после checkpoint.
+#
+# Checkpoint хранится в file-cache (или Redis/Memcached в проде).
+
+http:
+  address: 0.0.0.0:4195
+  debug_endpoints: true
+
+logger:
+  level: INFO
+  format: logfmt
+
+cache_resources:
+  - label: sync_checkpoint
+    file:
+      directory: ${CHECKPOINT_DIR:./data/checkpoints}
+      # ключ: last_synced_at
+
+input:
+  label: poll_users
+  generate:
+    interval: ${POLL_INTERVAL:10s}
+    count: 0   # бесконечно
+    mapping: |
+      root = {}
+
+pipeline:
+  processors:
+    # 1. Прочитать последний checkpoint (по умолчанию — epoch)
+    - label: load_checkpoint
+      branch:
+        processors:
+          - cache:
+              resource: sync_checkpoint
+              operator: get
+              key: last_synced_at
+        result_map: |
+          root.last_synced_at = if this.length() > 0 {
+            this.string()
+          } else {
+            "1970-01-01T00:00:00Z"
+          }
+
+    # Если ключа в кэше ещё нет (первый запуск) — cache get завершается ошибкой,
+    # branch не выполняет result_map. Ловим ошибку через catch и выставляем дефолт.
+    - label: first_run_default_epoch
+      catch:
+        - mapping: |
+            root.last_synced_at = "1970-01-01T00:00:00Z"
+
+    # 2. Выбрать только дельту
+    - label: fetch_delta
+      branch:
+        processors:
+          - sql_select:
+              driver: postgres
+              dsn: ${POSTGRES_DSN:postgres://postgres:postgres@172.18.0.1:7678/policy_v3?sslmode=disable}
+              table: users
+              columns: ["id", "email", "full_name", "created_at", "updated_at", "status"]
+              where: "updated_at > ?"
+              args_mapping: 'root = [ this.last_synced_at ]'
+              suffix: "ORDER BY updated_at ASC"
+        result_map: |
+          root = this
+
+    # 3. Развернуть массив строк в отдельные сообщения
+    - label: unarchive_rows
+      unarchive:
+        format: json_array
+
+    - label: enrich
+      mapping: |
+        meta id = this.id.string()
+        root = this
+        root.synced_at = now()
+        root.source = "postgresql_poll"
+
+    - label: log_row
+      log:
+        level: DEBUG
+        message: 'poll row id=${! meta("id") } updated_at=${! json("updated_at") }'
+
+    # 4. Обновить checkpoint (только если были строки)
+    - label: save_checkpoint
+      switch:
+        - check: meta("id") != null
+          processors:
+            - cache:
+                resource: sync_checkpoint
+                operator: set
+                key: last_synced_at
+                value: ${! json("updated_at") }
+
+output:
+  label: elasticsearch_users
+  elasticsearch_v8:
+    urls:
+      - ${ELASTICSEARCH_URL:http://172.17.0.1:9200}
+    index: users
+    action: index
+    id: ${! meta("id") }
+    max_in_flight: 16
+    batching:
+      count: 50
+      period: 1s

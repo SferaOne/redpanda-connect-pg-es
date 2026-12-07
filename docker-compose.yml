@@ -1,0 +1,18 @@
+services:
+  connect:
+    image: docker.redpanda.com/redpandadata/connect:latest
+    depends_on:
+      postgres:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+    environment:
+      POSTGRES_DSN: postgres://demo:demo@postgres:5432/demo?sslmode=disable
+      ELASTICSEARCH_URL: http://elasticsearch:9200
+    volumes:
+      - ./config/connect.yaml:/connect.yaml:ro
+    command: ["run", "/connect.yaml"]
+    ports:
+      - "4195:4195"
+    profiles:
+      - full

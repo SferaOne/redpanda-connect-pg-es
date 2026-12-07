@@ -1,0 +1,11 @@
+<component name="ProjectRunConfigurationManager">
+    <configuration default="false" name="Connect (Polling)" type="GoApplicationRunConfiguration" factoryName="Go Application">
+        <module name="redpanda-connect-pg-es" />
+        <working_directory value="$PROJECT_DIR$" />
+        <parameters value="run config/connect-polling.yaml" />
+        <kind value="PACKAGE" />
+        <package value="github.com/example/redpanda-connect-pg-es/cmd/connect" />
+        <directory value="$PROJECT_DIR$" />
+        <method v="2" />
+    </configuration>
+</component>

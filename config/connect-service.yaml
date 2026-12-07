@@ -1,0 +1,71 @@
+# Долгоживущий web-сервис: snapshot при старте + непрерывный CDC
+# При старте: полный снимок (или дельта через WAL) → Elasticsearch
+# Далее: каждое INSERT/UPDATE/DELETE из Postgres стримится в ES в реальном времени
+#
+# Требования Postgres: wal_level=logical, права REPLICATION
+# Запуск: rpk connect run config/connect-service.yaml
+#         или ./bin/connect run config/connect-service.yaml
+
+http:
+  address: 0.0.0.0:4195
+  debug_endpoints: true
+  # CORS / auth можно добавить через middleware при необходимости
+
+logger:
+  level: INFO
+  format: logfmt
+  add_timestamp: true
+
+metrics:
+  prometheus: {}
+  # GET http://localhost:4195/metrics
+
+input:
+  label: postgres_cdc_users
+  postgres_cdc:
+    dsn: ${POSTGRES_DSN:postgres://demo:demo@localhost:5432/demo?sslmode=disable}
+    schema: public
+    tables:
+      - users
+    # --- ключевые флаги для «дельта при старте + continuous» ---
+    stream_snapshot: true          # 1) снимок существующих строк
+    snapshot_batch_size: 1000
+    temporary_slot: false          # false = постоянный слот (переживёт рестарт)
+    slot_name: redpanda_connect_users
+    include_transaction_markers: false
+    auto_replay_nacks: true
+    checkpoint_limit: 1024
+
+pipeline:
+  processors:
+    - label: normalize
+      mapping: |
+        # meta("operation") = insert | update | delete | read (snapshot)
+        let op = meta("operation").or("read")
+
+        meta id = this.id.string()
+        meta es_action = if $op == "delete" { "delete" } else { "index" }
+
+        root = this
+        root.synced_at = now()
+        root.source = "postgresql_cdc"
+        root.cdc_operation = $op
+
+    - label: log_event
+      log:
+        level: INFO
+        message: 'cdc op=${! meta("operation").or("read") } id=${! meta("id") }'
+
+output:
+  label: elasticsearch_users
+  elasticsearch_v9:
+    urls:
+      - ${ELASTICSEARCH_URL:http://localhost:9200}
+    index: users
+    # index / delete в зависимости от операции CDC
+    action: ${! meta("es_action") }
+    id: ${! meta("id") }
+    max_in_flight: 32
+    batching:
+      count: 100
+      period: 500ms

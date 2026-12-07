@@ -1,0 +1,49 @@
+# Альтернатива: CDC (Change Data Capture) из PostgreSQL
+# Требует логическую репликацию (wal_level=logical) и слот репликации.
+# Подходит для непрерывной синхронизации изменений.
+
+http:
+  address: 0.0.0.0:4195
+
+logger:
+  level: INFO
+
+input:
+  label: postgres_cdc
+  postgres_cdc:
+    dsn: ${POSTGRES_DSN:postgres://postgres:postgres@172.18.0.1:7678/policy_v3?sslmode=disable}
+    schema: public
+    tables:
+      - users
+    stream_snapshot: true          # сначала полный снимок, потом изменения
+    temporary_slot: true           # для демо; в проде используйте постоянный слот
+    slot_name: redpanda_connect_users
+    include_transaction_markers: false
+
+pipeline:
+  processors:
+    - mapping: |
+        # postgres_cdc: тело сообщения = данные строки, операция — в метаданных.
+        # Маппим операцию CDC в action Elasticsearch:
+        # read (снапшот), insert, update -> index; delete -> delete.
+        meta id = this.id.string()
+        meta action = if meta("operation").string() == "delete" { "delete" } else { "index" }
+        root = this
+        root.synced_at = now()
+        root.source = "postgresql_cdc"
+    - log:
+        level: INFO
+        message: 'cdc op=${! meta("operation") } action=${! meta("action") } id=${! meta("id") }'
+
+output:
+  # v8-клиент совместим с Elasticsearch 8.x (v9 шлёт compatible-with=9, который ES 8.x отклоняет)
+  elasticsearch_v8:
+    urls:
+      - ${ELASTICSEARCH_URL:http://172.17.0.1:9200}
+    index: users
+    action: ${! meta("action") }
+    id: ${! meta("id") }
+    max_in_flight: 16
+    batching:
+      count: 50
+      period: 1s

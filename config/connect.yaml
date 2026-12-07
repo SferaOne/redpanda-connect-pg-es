@@ -1,0 +1,63 @@
+# Redpanda Connect: PostgreSQL → Elasticsearch (batch snapshot)
+# Декларативный пайплайн. Запуск: rpk connect run config/connect.yaml
+# или через Go-раннер / Docker.
+
+http:
+  address: 0.0.0.0:4195
+  debug_endpoints: true
+
+logger:
+  level: INFO
+  format: logfmt
+
+input:
+  label: postgres_users
+  sql_select:
+    driver: postgres
+    dsn: ${POSTGRES_DSN:postgres://postgres:postgres@172.18.0.1:7678/policy_v3?sslmode=disable}
+    table: users
+    columns:
+      - id
+      - email
+      - full_name
+      - created_at
+      - status
+    # where: status = ?          # раскомментируйте при необходимости
+    # args_mapping: '["active"]'
+    auto_replay_nacks: true
+
+pipeline:
+  processors:
+    - label: enrich
+      mapping: |
+        # Добавляем метаданные и нормализуем документ для ES
+        meta id = this.id.string()
+        root = this
+        root.synced_at = now()
+        root.source = "postgresql"
+    - label: log_row
+      log:
+        level: INFO
+        message: 'row id=${! meta("id") } email=${! json("email") }'
+
+output:
+  label: elasticsearch_users
+  # Используем v8-клиент: он совместим с Elasticsearch 8.x.
+  # elasticsearch_v9 шлёт заголовки compatible-with=9, которые ES 8.x отклоняет.
+  elasticsearch_v8:
+    urls:
+      - ${ELASTICSEARCH_URL:http://172.17.0.1:9200}
+    index: users
+    action: index
+    id: ${! meta("id") }
+    # Для авторизации раскомментируйте basic_auth и задайте пароль.
+    # Внимание: не оставляйте шаблоны интерполяции переменных окружения
+    # в комментариях — линтер конфига считает их обязательными.
+    # basic_auth:
+    #   enabled: true
+    #   username: elastic
+    #   password: "your-password-here"
+    max_in_flight: 16
+    batching:
+      count: 50
+      period: 1s
